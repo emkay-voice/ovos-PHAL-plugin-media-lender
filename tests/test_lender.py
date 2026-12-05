@@ -1,0 +1,175 @@
+import json
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+from mediavocab import MediaType, Release, Signals, Work
+from ovos_bus_client.message import Message
+from ovos_utils.fakebus import FakeBus
+
+from ovos_phal_plugin_media_lender import MediaLenderPlugin
+from ovos_phal_plugin_media_lender.streams import Streams, is_deferred
+
+
+class Provider:
+    def __init__(self, releases, delay=0.0):
+        self.releases, self.delay, self.asked = releases, delay, []
+
+    def search(self, signals, lang="en-us", **env):
+        self.asked.append((signals, lang, env))
+        time.sleep(self.delay)
+        return list(self.releases)
+
+    def shutdown(self):
+        pass
+
+
+def release(title, uri, conf, image=""):
+    return Release(work=Work(title=title, media_type=MediaType.MUSIC), uri=uri, match_confidence=conf, image=image)
+
+
+@pytest.fixture
+def upstream():
+    """A radio station and a CDN on the internet: no CORS, a Range-able file."""
+    body = bytes(range(256)) * 40
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            rng = self.headers.get("Range")
+            if rng:
+                a, b = rng[6:].split("-")
+                part = body[int(a):int(b) + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {a}-{b}/{len(body)}")
+            else:
+                part = body
+                self.send_response(200)
+            self.send_header("Content-Type", "audio/mpeg")
+            self.send_header("Content-Length", str(len(part)))
+            self.send_header("Accept-Ranges", "bytes")
+            self.end_headers()
+            self.wfile.write(part)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}", body
+    srv.shutdown()
+
+
+@pytest.fixture
+def streams():
+    s = Streams("", "127.0.0.1", 0, resolver=lambda uri: None)
+    s.start()
+    yield s
+    s.stop()
+
+
+def get(url, rng=None, method="GET"):
+    req = urllib.request.Request(url, method=method, headers={"Origin": "https://app.emkay.ai"})
+    if rng:
+        req.add_header("Range", rng)
+    return urllib.request.urlopen(req, timeout=5)
+
+
+def test_a_deferred_uri_is_one():
+    assert is_deferred("youtube//https://www.youtube.com/watch?v=x")
+    assert not is_deferred("https://radio.example/stream.mp3")
+    assert not is_deferred("file:///music/a.mp3")
+
+
+def test_a_file_here_with_range_and_cors(streams, tmp_path):
+    f = tmp_path / "Susan Himmelblå.mp3"
+    f.write_bytes(b"0123456789" * 100)
+    url = streams.address(f.as_uri())
+    assert url.endswith(".mp3") and "Susan" not in url             # nothing about the share
+    r = get(url)
+    assert r.status == 200 and r.headers["Access-Control-Allow-Origin"] == "*" and len(r.read()) == 1000
+    r = get(url, "bytes=10-19")
+    assert r.status == 206 and r.read() == b"0123456789" and r.headers["Content-Range"] == "bytes 10-19/1000"
+    assert streams.address(f.as_uri()) == url                         # one token per uri
+
+
+def test_a_stream_passed_on(streams, upstream):
+    base, body = upstream
+    url = streams.address(base + "/track.mp3")
+    r = get(url, "bytes=0-9")
+    assert r.status == 206 and r.read() == body[:10]
+    assert r.headers["Access-Control-Allow-Origin"] == "*" and r.headers["Content-Type"] == "audio/mpeg"
+
+
+def test_a_deferred_uri_is_resolved_when_played(upstream):
+    base, body = upstream
+    asked = []
+
+    def resolver(uri):
+        asked.append(uri)
+        return base + "/resolved.mp3"
+    s = Streams("", "127.0.0.1", 0, resolver=resolver)
+    s.start()
+    try:
+        url = s.address("youtube//https://www.youtube.com/watch?v=abc")
+        assert asked == []                                             # not at search time
+        assert get(url).read() == body
+        get(url).read()
+        assert asked == ["youtube//https://www.youtube.com/watch?v=abc"]   # fresh for a while
+    finally:
+        s.stop()
+
+
+def test_an_unknown_token(streams):
+    with pytest.raises(urllib.error.HTTPError) as e:
+        get(f"{streams.public_url}/nope")
+    assert e.value.code == 404
+
+
+# ---- the plugin on the bus -------------------------------------------------------------
+
+def lender(streams, providers, **config):
+    bus = FakeBus()
+    return bus, MediaLenderPlugin(bus=bus, config=config, providers=providers, streams=streams)
+
+
+def ask(bus, msg_type, data):
+    return bus.wait_for_response(Message(msg_type, data), msg_type + ".response", 5).data
+
+
+def test_search_every_provider_best_first(streams, tmp_path):
+    f = tmp_path / "a.mp3"
+    f.write_bytes(b"x")
+    local = Provider([release("Susan Himmelblå", f.as_uri(), 0.9, image=(tmp_path / "cover.jpg").as_uri())])
+    radio = Provider([release("Radio 100", "https://radio.example/live", 0.5)])
+    slow = Provider([release("Too late", "https://x", 1.0)], delay=2)
+    peer = Provider([release("Borrowed", "https://house/x", 1.0)])
+    bus, p = lender(streams, {"local": local, "radio": radio, "slow": slow, "peer": peer}, timeout=0.5)
+    got = ask(bus, "ovos.media.search", {"signals": {"title": "susan himmelblå"}, "lang": "da-dk",
+                                         "supported_playback_types": ["audio"]})
+    titles = [r["work"]["title"] for r in got["results"]]
+    assert titles == ["Susan Himmelblå", "Radio 100"]                  # not the slow one, nor what's borrowed
+    first = got["results"][0]
+    assert first["uri"].startswith(streams.public_url) and first["image"].startswith(streams.public_url)
+    assert first["extra"]["lent_by_provider"] == "local"
+    signals, lang, env = local.asked[0]
+    assert signals.title == "susan himmelblå" and lang == "da-dk" and env == {"supported_playback_types": {"audio"}}
+    # the borrower can make a Release of it again
+    assert Release.model_validate(first).work.title == "Susan Himmelblå"
+    json.dumps(got)
+
+
+def test_max_results_and_a_bad_query(streams):
+    many = Provider([release(f"Song {i}", f"https://x/{i}", i / 100) for i in range(30)])
+    bus, p = lender(streams, {"many": many}, max_results=5)
+    got = ask(bus, "ovos.media.search", {"signals": {"title": "song"}})
+    assert [r["work"]["title"] for r in got["results"]] == ["Song 29", "Song 28", "Song 27", "Song 26", "Song 25"]
+    assert ask(bus, "ovos.media.search", {"signals": {"medium": "nonsense"}})["error"]["code"] == "invalid"
+
+
+def test_featured(streams):
+    radio = Provider([release("Radio 100", "https://radio.example/live", 0.5)])
+    bus, p = lender(streams, {"radio": radio})
+    got = ask(bus, "ovos.media.featured", {"media_type": "radio"})
+    assert [r["work"]["title"] for r in got["results"]] == ["Radio 100"]
+    assert radio.asked[0][0].medium == MediaType.RADIO

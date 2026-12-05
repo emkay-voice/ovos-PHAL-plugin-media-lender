@@ -1,0 +1,148 @@
+"""ovos-PHAL-plugin-media-lender: a search of this OVOS's media, for other devices to play.
+
+It answers ``ovos.media.search`` and ``ovos.media.featured`` (the contract in
+ovos-PHAL-plugin-peers' docs/LENDING.md part 3) by asking the MediaProviders
+installed here - local files, a NAS, radio, YouTube, SoundCloud, whatever
+this OVOS has - and answers with their releases as JSON, each one's media at
+an address of its own (streams.py), so a browser on another device can play
+it. Lent with peers (the ``ovos.media`` preset), the borrower's
+ovos-media-provider-peer makes them its results. Nothing is played here.
+
+Configuration, in mycroft.conf:
+
+    "PHAL": {
+      "ovos-PHAL-plugin-media-lender": {
+        "public_url": "https://house.local/media",  # where the devices reach the streams
+        "host": "127.0.0.1", "port": 8395,          # the streams' server (behind a proxy)
+        "max_results": 15,
+        "timeout": 3.5,                             # seconds for the providers to answer
+        "exclude": ["peer"]                         # never lend what this OVOS borrows
+      }
+    }
+
+The providers' own settings are mycroft.conf's ``media_providers``, as OCP reads them.
+"""
+from __future__ import annotations
+
+import concurrent.futures
+from typing import Optional
+
+from ovos_bus_client.message import Message
+from ovos_plugin_manager.phal import PHALPlugin
+from ovos_utils.log import LOG
+
+from .streams import Streams, local_path
+
+PLUGIN = "ovos-PHAL-plugin-media-lender"
+
+
+def load_providers(config: Optional[dict] = None) -> dict:
+    from ovos_plugin_manager.media_provider import load_media_providers
+    return load_media_providers(config)
+
+
+class MediaLenderPlugin(PHALPlugin):
+    def __init__(self, bus=None, config=None, providers: Optional[dict] = None, streams: Optional[Streams] = None):
+        super().__init__(bus=bus, name=PLUGIN, config=config)
+        self.max_results = int(self.config.get("max_results", 15))
+        self.timeout = float(self.config.get("timeout", 3.5))
+        exclude = set(self.config.get("exclude") or ["peer"])
+        found = providers if providers is not None else load_providers(self.config.get("media_providers"))
+        self.providers = {n: p for n, p in found.items() if n not in exclude}
+        self.streams = streams or Streams(self.config.get("public_url", ""), self.config.get("host", "127.0.0.1"),
+                                          int(self.config.get("port", 8395)),
+                                          allow_origin=self.config.get("allow_origin", "*"))
+        if self.streams.server is None:
+            try:
+                self.streams.start()
+            except OSError as e:
+                LOG.error(f"{PLUGIN}: the streams' server didn't start: {e}")
+        self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(2, len(self.providers)))
+        self.bus.on("ovos.media.search", self.handle_search)
+        self.bus.on("ovos.media.featured", self.handle_featured)
+        LOG.info(f"{PLUGIN}: lending {', '.join(self.providers) or 'nothing'} at {self.streams.public_url}")
+
+    # ---- asking the providers ------------------------------------------------------------
+    def search(self, signals, lang: str = "en-us", **env) -> list:
+        """Every provider's releases, best first, at most max_results."""
+        futures = {self.pool.submit(self._one, name, p, signals, lang, env): name
+                   for name, p in self.providers.items()}
+        releases = []
+        done, _ = concurrent.futures.wait(futures, timeout=self.timeout)
+        for f in done:
+            try:
+                releases += [(futures[f], r) for r in f.result() or []]
+            except Exception as e:
+                LOG.debug(f"{PLUGIN}: {futures[f]}: {e}")
+        releases.sort(key=lambda nr: getattr(nr[1], "match_confidence", 0) or 0, reverse=True)
+        return releases[:self.max_results]
+
+    @staticmethod
+    def _one(name, provider, signals, lang, env):
+        return provider.search(signals, lang, **env)
+
+    def to_json(self, name: str, release) -> dict:
+        """A release as the borrower gets it: mediavocab's JSON, its media (and a
+        picture kept here) at an address of the lender's."""
+        data = release.model_dump(mode="json")
+        data["uri"] = self.streams.address(data.get("uri") or "")
+        image = data.get("image") or ""
+        if image and local_path(image) is not None:
+            data["image"] = self.streams.address(image)
+        data.setdefault("extra", {})["lent_by_provider"] = name
+        return data
+
+    # ---- the bus -----------------------------------------------------------------
+    def _signals(self, data: dict):
+        from mediavocab import Signals
+        raw = data.get("signals") or {}
+        if isinstance(raw, str):
+            raw = {"title": raw}
+        return Signals.model_validate(raw)
+
+    def _env(self, data: dict) -> dict:
+        env = {}
+        if data.get("supported_playback_types"):
+            env["supported_playback_types"] = set(data["supported_playback_types"])
+        if data.get("blocked_genres"):
+            env["blocked_genres"] = set(data["blocked_genres"])
+        if data.get("region"):
+            env["region"] = data["region"]
+        return env
+
+    def _answer(self, message: Message, releases: list) -> None:
+        results = []
+        for name, r in releases:
+            try:
+                results.append(self.to_json(name, r))
+            except Exception as e:
+                LOG.debug(f"{PLUGIN}: a release from {name} left out: {e}")
+        self.bus.emit(message.response({"ok": True, "results": results}))
+
+    def handle_search(self, message: Message):
+        try:
+            signals = self._signals(message.data or {})
+        except Exception as e:
+            return self.bus.emit(message.response({"ok": False, "error": {"code": "invalid", "message": str(e)}}))
+        self._answer(message, self.search(signals, message.data.get("lang") or "en-us", **self._env(message.data)))
+
+    def handle_featured(self, message: Message):
+        """ "Play something": what the providers give for no title at all (radio, news)."""
+        from mediavocab import Signals
+        data = message.data or {}
+        raw = {"medium": data["media_type"]} if data.get("media_type") else {}
+        try:
+            signals = Signals.model_validate(raw)
+        except Exception:
+            signals = Signals()
+        self._answer(message, self.search(signals, data.get("lang") or "en-us", **self._env(data)))
+
+    def shutdown(self):
+        self.streams.stop()
+        self.pool.shutdown(wait=False)
+        for p in self.providers.values():
+            try:
+                p.shutdown()
+            except Exception:
+                pass
+        super().shutdown()
