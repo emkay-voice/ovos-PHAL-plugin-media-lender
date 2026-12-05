@@ -35,6 +35,7 @@ Homepage = "https://github.com/emkay-voice/ovos-PHAL-plugin-media-lender"
 Issues = "https://github.com/emkay-voice/ovos-PHAL-plugin-media-lender/issues"
 Contract = "https://github.com/emkay-voice/ovos-PHAL-plugin-peers/blob/dev/docs/LENDING.md"
 Emkay = "https://github.com/emkay-voice/emkay"
+Icon = "https://raw.githubusercontent.com/emkay-voice/ovos-PHAL-plugin-media-lender/main/icon.png"
 
 [project.entry-points."opm.phal"]
 ovos-PHAL-plugin-media-lender = "ovos_phal_plugin_media_lender:MediaLenderPlugin"
