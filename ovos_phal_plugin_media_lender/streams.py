@@ -7,8 +7,12 @@ a browser on another device can play: the file isn't there, the stream
 doesn't allow a web page to read it (CORS) or isn't https, and YouTube's
 addresses are made for one client and expire. So the lender gives each a
 token, and serves ``<public_url>/<token>``: the file with Range (seeking), or
-the stream fetched here and passed on - resolved by the extractors only when
-it is asked for, so it is fresh. With CORS, so any page may play it.
+the stream fetched here and passed on - resolved only when it is asked for,
+so it is fresh: by OCP's stream extractors, and for a page of YouTube,
+SoundCloud or Bandcamp (as their providers give) by yt-dlp when installed
+(the ``yt-dlp`` extra). YouTube's addresses are made for the address that
+asked: here, and it is here that fetches. With CORS (and Private Network
+Access), so any page may play it.
 
 A token names one uri for a day; nothing about the share, the account or
 the provider reaches the borrower.
@@ -109,14 +113,15 @@ class Streams:
     def resolve(self, token: str) -> Optional[str]:
         """The uri behind a token, as something to fetch or a file."""
         uri = self.tokens.uri(token)
-        if uri is None or not is_deferred(uri):
+        if uri is None or local_path(uri) is not None:
             return uri
         cached = self.tokens.resolved.get(token)
         if cached and time.time() - cached[1] < RESOLVED_SECONDS:
             return cached[0]
-        playable = (self.resolver or _extract)(uri)
-        if playable:
-            self.tokens.resolved[token] = (playable, time.time())
+        playable = (self.resolver or _extract)(uri)      # None: nothing to resolve it to
+        if not playable:
+            return None if is_deferred(uri) else uri
+        self.tokens.resolved[token] = (playable, time.time())
         return playable
 
     # ---- the server ------------------------------------------------------------------
@@ -131,6 +136,8 @@ class Streams:
 
             def _cors(self):
                 self.send_header("Access-Control-Allow-Origin", streams.allow_origin)
+                # a page from the internet (app.emkay.ai) playing from the house's LAN address
+                self.send_header("Access-Control-Allow-Private-Network", "true")
                 self.send_header("Access-Control-Allow-Headers", "Range")
                 self.send_header("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges")
 
@@ -252,14 +259,43 @@ class Streams:
 
 
 _handler = None
+#: pages yt-dlp makes a stream of, when no OCP extractor does
+PAGES = ("youtube.com", "youtu.be", "soundcloud.com", "bandcamp.com")
 
 
 def _extract(uri: str) -> Optional[str]:
-    """OCP's stream extractors (yt-dlp for YouTube, SoundCloud …), as OCP uses them."""
+    """What to fetch for a uri: OCP's stream extractors, as OCP uses them, then
+    yt-dlp for a page of YouTube, SoundCloud or Bandcamp. None when neither
+    makes anything else of it."""
     global _handler
-    if _handler is None:
-        from ovos_plugin_manager.ocp import StreamHandler
-        _handler = StreamHandler()
-    meta = _handler.extract_stream(uri, video=False) or {}
-    found = meta.get("uri")
-    return found if found and not is_deferred(found) else None
+    found = None
+    try:
+        if _handler is None:
+            from ovos_plugin_manager.ocp import StreamHandler
+            _handler = StreamHandler()
+        found = (_handler.extract_stream(uri, video=False) or {}).get("uri")
+    except Exception:
+        found = None
+    if found and found != uri and not is_deferred(found):
+        return found
+    page = uri.split("//", 1)[1] if is_deferred(uri) else uri
+    host = urllib.parse.urlparse(page).hostname or ""
+    if any(host == p or host.endswith("." + p) for p in PAGES):
+        return _ytdlp(page)
+    return None
+
+
+def _ytdlp(page: str) -> Optional[str]:
+    try:
+        import yt_dlp
+    except ImportError:
+        return None
+    try:
+        with yt_dlp.YoutubeDL({"format": "bestaudio/best", "quiet": True, "no_warnings": True,
+                               "noplaylist": True}) as ydl:
+            info = ydl.extract_info(page, download=False) or {}
+        if info.get("entries"):
+            info = next((e for e in info["entries"] if e), {}) or {}
+        return info.get("url")
+    except Exception:
+        return None

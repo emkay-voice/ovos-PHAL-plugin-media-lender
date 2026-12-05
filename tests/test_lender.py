@@ -173,3 +173,33 @@ def test_featured(streams):
     got = ask(bus, "ovos.media.featured", {"media_type": "radio"})
     assert [r["work"]["title"] for r in got["results"]] == ["Radio 100"]
     assert radio.asked[0][0].medium == MediaType.RADIO
+
+
+def test_a_page_is_resolved_too_and_a_plain_stream_is_passed_as_it_is(upstream):
+    base, body = upstream
+    resolved = {"https://www.youtube.com/watch?v=abc": base + "/audio.webm"}
+    s = Streams("", "127.0.0.1", 0, resolver=lambda uri: resolved.get(uri))
+    s.start()
+    try:
+        assert get(s.address("https://www.youtube.com/watch?v=abc")).read() == body
+        assert get(s.address(base + "/radio.mp3")).read() == body
+        r = urllib.request.urlopen(urllib.request.Request(s.address(base + "/x"), method="OPTIONS"), timeout=5)
+        assert r.headers["Access-Control-Allow-Private-Network"] == "true"
+    finally:
+        s.stop()
+
+
+def test_pages_for_yt_dlp():
+    from ovos_phal_plugin_media_lender import streams
+    asked = []
+    streams._handler = type("H", (), {"extract_stream": lambda self, uri, video=True: {"uri": uri}})()
+    real = streams._ytdlp
+    streams._ytdlp = lambda page: asked.append(page) or "https://cdn/audio"
+    try:
+        assert streams._extract("https://www.youtube.com/watch?v=abc") == "https://cdn/audio"
+        assert streams._extract("youtube//https://youtu.be/abc") == "https://cdn/audio"
+        assert streams._extract("https://radio.example/live.mp3") is None
+        assert asked == ["https://www.youtube.com/watch?v=abc", "https://youtu.be/abc"]
+    finally:
+        streams._ytdlp = real
+        streams._handler = None

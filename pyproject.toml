@@ -27,6 +27,8 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest"]
+# a stream of a YouTube, SoundCloud or Bandcamp page, when no OCP extractor makes one
+yt-dlp = ["yt-dlp"]
 
 [project.urls]
 Homepage = "https://github.com/emkay-voice/ovos-PHAL-plugin-media-lender"

@@ -19,9 +19,15 @@ pip install ovos-PHAL-plugin-media-lender
 - **Every result at an address of its own**, `<public_url>/<token>`, served by
   a small server in the plugin: a file here with Range (so seeking works), a
   stream fetched here and passed on, with CORS – so a browser on another
-  device can play what it couldn't reach itself. YouTube, SoundCloud and
-  other `"{sei}//…"` results are resolved by OCP's stream extractors only when
-  they are played, so the address is fresh.
+  device can play what it couldn't reach itself. YouTube, SoundCloud,
+  Bandcamp and other results that need resolving are resolved only when they
+  are played, so the address is fresh: by OCP's stream extractors, and for
+  their pages by [yt-dlp](https://github.com/yt-dlp/yt-dlp) when installed
+  (`pip install ovos-PHAL-plugin-media-lender[yt-dlp]`). YouTube's addresses
+  are made for the address that asked – the house – and it is the house that
+  fetches.
+- CORS and Private Network Access headers, so a page from the internet (as
+  app.emkay.ai) may play from the house's LAN address.
 - A token names one track for a day. No share, key, account or provider
   reaches the device that plays it.
 - Nothing is played here.
