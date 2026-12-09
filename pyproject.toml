@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ovos-PHAL-plugin-media-lender"
-version = "0.1.0"
+version = "0.1.1"
 description = "OpenVoiceOS PHAL plugin: a search of this OVOS's media - local files, a NAS, radio, YouTube, SoundCloud - for other devices to play, each result at an address of its own a browser can play"
 readme = "README.md"
 license = {text = "Apache-2.0"}
