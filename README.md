@@ -36,7 +36,7 @@ Lent with [peers](https://github.com/emkay-voice/ovos-PHAL-plugin-peers) (the
 `ovos.media` preset) – the borrower's
 [ovos-media-provider-peer](https://github.com/emkay-voice/ovos-media-provider-peer)
 makes the house's releases its own results. The contract is peers'
-[docs/LENDING.md](https://github.com/emkay-voice/ovos-PHAL-plugin-peers/blob/dev/docs/LENDING.md),
+[docs/LENDING.md](https://github.com/emkay-voice/ovos-PHAL-plugin-peers/blob/main/docs/LENDING.md),
 part 3.
 
 ## Configuration

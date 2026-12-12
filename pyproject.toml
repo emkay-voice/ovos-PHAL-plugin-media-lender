@@ -33,7 +33,7 @@ yt-dlp = ["yt-dlp"]
 [project.urls]
 Homepage = "https://github.com/emkay-voice/ovos-PHAL-plugin-media-lender"
 Issues = "https://github.com/emkay-voice/ovos-PHAL-plugin-media-lender/issues"
-Contract = "https://github.com/emkay-voice/ovos-PHAL-plugin-peers/blob/dev/docs/LENDING.md"
+Contract = "https://github.com/emkay-voice/ovos-PHAL-plugin-peers/blob/main/docs/LENDING.md"
 Emkay = "https://github.com/emkay-voice/emkay"
 Icon = "https://raw.githubusercontent.com/emkay-voice/ovos-PHAL-plugin-media-lender/main/icon.png"
 
