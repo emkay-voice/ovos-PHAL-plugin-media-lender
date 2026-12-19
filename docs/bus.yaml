@@ -1,0 +1,12 @@
+# The bus messages this repo sends and hears – read by the Emkay technical manual
+# (emkay.ai/technical-manual), format: github.com/emkay-voice/design/blob/main/guide/bus.md
+
+emits:
+  ovos.media.search.response:
+    when: answers ovos.media.search
+    data: '{error, ok}'
+listens:
+  ovos.media.featured:
+    does: '"Play something": what the providers give for no title at all (radio, news)'
+  ovos.media.search:
+    does: searches the house's media for a borrowing Emkay, with its own providers
