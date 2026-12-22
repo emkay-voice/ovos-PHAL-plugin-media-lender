@@ -32,6 +32,7 @@ from typing import Optional
 
 TOKEN_SECONDS = 24 * 3600
 RESOLVED_SECONDS = 20 * 60          # an extractor's answer is fresh this long
+TRIES = 5                           # YouTube refuses about every third address it gives; a new one is asked for
 MAX_TOKENS = 5000
 CHUNK = 64 * 1024
 PASS_ON = ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "Last-Modified", "ETag")
@@ -124,6 +125,11 @@ class Streams:
         self.tokens.resolved[token] = (playable, time.time())
         return playable
 
+    def dead(self, token: str) -> bool:
+        """The address a token was resolved to doesn't work: the next resolve() makes a new one.
+        False when it was never resolved, so asking again gives the same."""
+        return self.tokens.resolved.pop(token, None) is not None
+
     # ---- the server ------------------------------------------------------------------
     def start(self) -> None:
         streams = self
@@ -172,7 +178,7 @@ class Streams:
                     if path is not None:
                         self._file(path, head)
                     elif uri.startswith(("http://", "https://")):
-                        self._proxy(uri, head)
+                        self._proxy(uri, head, token)
                     else:
                         self._fail(404)
                 except (BrokenPipeError, ConnectionResetError):
@@ -219,13 +225,22 @@ class Streams:
                         self.wfile.write(data)
                         left -= len(data)
 
-            def _proxy(self, uri, head):
-                req = urllib.request.Request(uri, method="HEAD" if head else "GET",
-                                             headers={"User-Agent": "OpenVoiceOS media lender"})
-                if self.headers.get("Range"):
-                    req.add_header("Range", self.headers["Range"])
+            def _fetch(self, uri, head, token):
+                for left in range(TRIES - 1, -1, -1):
+                    req = urllib.request.Request(uri, method="HEAD" if head else "GET",
+                                                 headers={"User-Agent": "OpenVoiceOS media lender"})
+                    if self.headers.get("Range"):
+                        req.add_header("Range", self.headers["Range"])
+                    try:
+                        return urllib.request.urlopen(req, timeout=20)
+                    except urllib.error.HTTPError as e:
+                        if not left or e.code not in (403, 404, 410) or not streams.dead(token):
+                            raise
+                        uri = streams.resolve(token) or uri
+
+            def _proxy(self, uri, head, token):
                 try:
-                    up = urllib.request.urlopen(req, timeout=20)
+                    up = self._fetch(uri, head, token)
                 except urllib.error.HTTPError as e:
                     return self._fail(e.code if e.code in (404, 416) else 502)
                 except Exception:

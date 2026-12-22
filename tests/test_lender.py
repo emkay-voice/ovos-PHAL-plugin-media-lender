@@ -160,7 +160,7 @@ def test_search_every_provider_best_first(streams, tmp_path):
 
 
 def test_max_results_and_a_bad_query(streams):
-    many = Provider([release(f"Song {i}", f"https://x/{i}", i / 100) for i in range(30)])
+    many = Provider([release(f"Song {i}", f"https://x/{i}", i / 100) for i in range(1, 30)])
     bus, p = lender(streams, {"many": many}, max_results=5)
     got = ask(bus, "ovos.media.search", {"signals": {"title": "song"}})
     assert [r["work"]["title"] for r in got["results"]] == ["Song 29", "Song 28", "Song 27", "Song 26", "Song 25"]
@@ -203,3 +203,55 @@ def test_pages_for_yt_dlp():
     finally:
         streams._ytdlp = real
         streams._handler = None
+
+
+def test_a_dead_address_is_made_anew(tmp_path):
+    """YouTube refuses some of the addresses it gives: the next one is asked for, and a dead one isn't kept."""
+    import http.server
+    import threading
+
+    class Up(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            ok = self.path == "/3"
+            self.send_response(200 if ok else 403)
+            self.send_header("Content-Length", "4" if ok else "0")
+            self.end_headers()
+            if ok:
+                self.wfile.write(b"song")
+    up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Up)
+    threading.Thread(target=up.serve_forever, daemon=True).start()
+    asked = []
+
+    def resolver(uri):
+        asked.append(uri)
+        return f"http://127.0.0.1:{up.server_address[1]}/{len(asked)}"
+    s = Streams("", "127.0.0.1", 0, resolver=resolver)
+    s.start()
+    try:
+        assert get(s.address("youtube//https://www.youtube.com/watch?v=x")).read() == b"song"
+        assert get(s.address("youtube//https://www.youtube.com/watch?v=x")).read() == b"song"
+        assert len(asked) == 3                       # the good one is kept
+    finally:
+        s.stop()
+        up.shutdown()
+
+
+def test_songs_nobody_scored_come_before_a_station_with_half_the_name():
+    from mediavocab import MediaType, Release, Signals, Work
+
+    from ovos_phal_plugin_media_lender import scored
+
+    def r(title, conf=0.0):
+        return Release(work=Work(title=title, media_type=MediaType.MUSIC), uri="https://x/" + title, match_confidence=conf)
+    q = Signals(title="kim larsen")
+    assert scored(r("Kim Larsen - Papirsklip"), q).match_confidence == 0.7 > scored(r("100% Kim Larsen", 0.51), q).match_confidence == 0.51
+    assert scored(r("Kim Wilde - Cambodia"), q).match_confidence == 0.35
+    assert scored(r("Rave"), q).match_confidence == 0
+    assert scored(r("Rave"), Signals()).match_confidence == 0
+    station = Release(work=Work(title="DR P3", media_type=MediaType.RADIO), uri="https://x/p3", match_confidence=0.6)
+    assert scored(station, Signals(title="dr p3")).match_confidence == 0.95
+    assert scored(station, Signals(title="p3")).match_confidence == 0.95
+    assert scored(station, Signals(title="p3 fyn")).match_confidence == 0.6
