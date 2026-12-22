@@ -25,6 +25,7 @@ The providers' own settings are mycroft.conf's ``media_providers``, as OCP reads
 from __future__ import annotations
 
 import concurrent.futures
+import re
 from typing import Optional
 
 from ovos_bus_client.message import Message
@@ -39,6 +40,34 @@ PLUGIN = "ovos-PHAL-plugin-media-lender"
 def load_providers(config: Optional[dict] = None) -> dict:
     from ovos_plugin_manager.media_provider import load_media_providers
     return load_media_providers(config)
+
+
+#: what a station's name has besides what one says: "P4 Fyn" is "DR P4 Fyn (AAC)"
+STATION = {"dr", "radio", "fm", "dab", "live", "aac", "mp3", "hd", "hq", "128k", "192k", "320k"}
+
+
+def _words(text) -> set:
+    return set(re.findall(r"\w+", str(text or "").lower()))
+
+
+def scored(release, signals):
+    """A release with how well it fits. A provider that doesn't say (YouTube's, SoundCloud's) gave 0, so a radio
+    station with half the name in it came before every song – and the borrower, who only sees the best, played that.
+    All the words asked for in the title or the artist: a good hit; a better one when it is the artist's own. A station
+    called just what was asked for is best: "DR P3" is the radio, not a song on its channel."""
+    asked = _words(getattr(signals, "title", "")) | _words(getattr(signals, "artist", ""))
+    kind = str(getattr(getattr(release.work, "media_type", ""), "value", getattr(release.work, "media_type", "")))
+    if asked and kind == "radio" and asked <= _words(release.work.title) <= asked | STATION:
+        return release.model_copy(update={"match_confidence": max(0.95, release.match_confidence or 0)})
+    if getattr(release, "match_confidence", 0):
+        return release
+    if not asked:
+        return release
+    names = [_words(getattr(getattr(c, "entity", None), "name", "")) for c in getattr(release.work, "credits", None) or []]
+    found = _words(release.work.title).union(*names)
+    share = len(asked & found) / len(asked)
+    own = share == 1 and any(n and n <= asked for n in names)
+    return release.model_copy(update={"match_confidence": round(0.85 if own else 0.7 * share, 2)})
 
 
 class MediaLenderPlugin(PHALPlugin):
@@ -71,7 +100,7 @@ class MediaLenderPlugin(PHALPlugin):
         done, _ = concurrent.futures.wait(futures, timeout=self.timeout)
         for f in done:
             try:
-                releases += [(futures[f], r) for r in f.result() or []]
+                releases += [(futures[f], scored(r, signals)) for r in f.result() or []]
             except Exception as e:
                 LOG.debug(f"{PLUGIN}: {futures[f]}: {e}")
         releases.sort(key=lambda nr: getattr(nr[1], "match_confidence", 0) or 0, reverse=True)
