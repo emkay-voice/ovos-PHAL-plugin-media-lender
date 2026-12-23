@@ -255,3 +255,54 @@ def test_songs_nobody_scored_come_before_a_station_with_half_the_name():
     assert scored(station, Signals(title="dr p3")).match_confidence == 0.95
     assert scored(station, Signals(title="p3")).match_confidence == 0.95
     assert scored(station, Signals(title="p3 fyn")).match_confidence == 0.6
+
+
+def test_a_clip_comes_after_the_whole_songs(streams, tmp_path):
+    """SoundCloud has the well-known songs as 30 seconds: they were the artist's own, so they came first."""
+    def song(title, uri, seconds):
+        work = Work(title=title, media_type=MediaType.MUSIC, runtime=seconds)
+        return Release(work=work, uri=uri)
+    own = tmp_path / "jingle.mp3"
+    own.write_bytes(b"x")
+    clips = Provider([song("Kim Larsen - Papirsklip", "soundcloud//https://soundcloud.com/k/p", 30)])
+    songs = Provider([song("Kim Larsen - Rita", "youtube//https://youtube.com/watch?v=1", 200),
+                      song("Kim Larsen jingle", own.as_uri(), 12)])
+    bus, p = lender(streams, {"soundcloud": clips, "youtube": songs})
+    got = ask(bus, "ovos.media.search", {"signals": {"title": "kim larsen"}})["results"]
+    assert got[-1]["work"]["title"] == "Kim Larsen - Papirsklip" and got[-1]["match_confidence"] < 0.5
+    assert {r["match_confidence"] for r in got[:-1]} == {0.7}
+
+
+def test_several_searches_at_once_do_not_wait_in_line(streams):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from mediavocab import Signals
+
+    class Slow(Provider):
+        def search(self, *a, **k):
+            time.sleep(0.3)
+            return super().search(*a, **k)
+    bus, p = lender(streams, {"a": Slow([]), "b": Slow([])})
+    began = time.monotonic()
+    with ThreadPoolExecutor(5) as pool:
+        list(pool.map(lambda t: p.search(Signals(title=t)), "abcde"))
+    assert time.monotonic() - began < 0.8
+
+
+def test_with_enough_good_songs_the_slow_one_is_not_waited_for(streams):
+    import time
+
+    class Slow(Provider):
+        def search(self, *a, **k):
+            time.sleep(1.5)
+            return super().search(*a, **k)
+    slow = Slow([release("Late", "https://x/late", 1.0)])
+    many = Provider([release(f"Song {i}", f"https://x/{i}", 0.8) for i in range(5)])
+    few = Provider([release("Song", "https://x/1", 0.8)])
+    began = time.monotonic()
+    bus, p = lender(streams, {"many": many, "slow": slow})
+    got = ask(bus, "ovos.media.search", {"signals": {"title": "song"}})["results"]
+    assert time.monotonic() - began < 1.2 and len(got) == 5
+    bus, p = lender(streams, {"few": few, "slow": slow})
+    got = ask(bus, "ovos.media.search", {"signals": {"title": "song"}})["results"]
+    assert [r["work"]["title"] for r in got] == ["Late", "Song"]          # not enough: worth the wait
